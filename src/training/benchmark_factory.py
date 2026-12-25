@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import json
-import os
+import math
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -11,6 +11,24 @@ try:
 except (ImportError, ValueError):
     from utils import set_seed, try_set_torch_seed
 
+
+def _import_real_torch():
+    """Return the torch module only if a genuine PyTorch installation is present."""
+    try:
+        import torch
+
+        if hasattr(torch, "tensor") and hasattr(torch, "autograd"):
+            return torch
+    except ImportError:
+        pass
+    return None
+
+
+def _select_device(torch_mod, device_str: str):
+    req = str(device_str).lower()
+    if req in {"cuda", "auto"} and torch_mod.cuda.is_available():
+        return torch_mod.device("cuda")
+    return torch_mod.device("cpu")
 
 
 def get_benchmark(benchmark_type: str):
@@ -47,165 +65,11 @@ def get_benchmark(benchmark_type: str):
             raise ValueError(f"Unsupported benchmark type: {benchmark_type}")
 
 
-
-def train_pinn_ode(cfg, bench) -> dict[str, Any]:
-    """Train PINN for ODE benchmark (PyTorch if available, else NumPy PINN simulation)."""
-    try:
-        import torch
-        HAS_TORCH = True
-    except ImportError:
-        torch = None
-        HAS_TORCH = False
-
-    if HAS_TORCH:
-        device = torch.device("cuda" if cfg.device == "cuda" and torch.cuda.is_available() else "cpu")
-
-        try:
-            from ..models.mlp import MLP
-        except (ImportError, ValueError):
-            from models.mlp import MLP
-
-        model = MLP(1, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
-
-        # Create optimizer
-        opt_name = cfg.optimizer.lower()
-        if opt_name == "adam":
-            opt = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
-            use_lbfgs = False
-        elif opt_name == "adamw":
-            opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.lr))
-            use_lbfgs = False
-        elif opt_name == "lbfgs":
-            opt = torch.optim.LBFGS(
-                model.parameters(),
-                lr=float(cfg.lr),
-                max_iter=int(cfg.lbfgs_max_iter),
-            )
-            use_lbfgs = True
-        else:
-            raise ValueError(f"Unsupported optimizer: {cfg.optimizer}")
-
-        # Collocation points and initial condition
-        rng = np.random.default_rng(cfg.seed + 123)
-        t_col_np = rng.uniform(cfg.t0, cfg.t1, size=(int(cfg.n_collocation), 1)).astype(np.float32)
-        t_col = torch.tensor(t_col_np, device=device, requires_grad=True)
-
-        t0_tensor = torch.tensor([[cfg.t0]], device=device, requires_grad=True)
-        y0_target = torch.tensor([[1.0]], device=device)
-
-        last_loss = None
-
-        if use_lbfgs:
-            for _ in range(int(cfg.n_steps)):
-                def closure():
-                    opt.zero_grad()
-
-                    y = model(t_col)
-                    dy_dt = torch.autograd.grad(
-                        outputs=y,
-                        inputs=t_col,
-                        grad_outputs=torch.ones_like(y),
-                        create_graph=True,
-                        retain_graph=True,
-                    )[0]
-                    r = dy_dt + y
-                    loss_phys = torch.mean(r**2)
-
-                    y0_pred = model(t0_tensor)
-                    loss_ic = torch.mean((y0_pred - y0_target) ** 2)
-
-                    loss = float(cfg.w_phys) * loss_phys + float(cfg.w_ic) * loss_ic
-                    loss.backward()
-                    return loss
-
-                loss_tensor = opt.step(closure)
-                if loss_tensor is not None:
-                    try:
-                        last_loss = float(loss_tensor.detach().cpu().item())
-                    except Exception:
-                        pass
-        else:
-            for _ in range(int(cfg.n_steps)):
-                opt.zero_grad(set_to_none=True)
-
-                # Physics residual: dy/dt + y = 0
-                y = model(t_col)
-                dy_dt = torch.autograd.grad(
-                    outputs=y,
-                    inputs=t_col,
-                    grad_outputs=torch.ones_like(y),
-                    create_graph=True,
-                    retain_graph=True,
-                )[0]
-                r = dy_dt + y
-                loss_phys = torch.mean(r**2)
-
-                # Initial condition
-                y0_pred = model(t0_tensor)
-                loss_ic = torch.mean((y0_pred - y0_target) ** 2)
-
-                loss = float(cfg.w_phys) * loss_phys + float(cfg.w_ic) * loss_ic
-                loss.backward()
-                opt.step()
-
-                try:
-                    last_loss = float(loss.detach().cpu().item())
-                except Exception:
-                    pass
-
-        # Evaluation on grid
-        t_eval = np.linspace(cfg.t0, cfg.t1, int(cfg.n_eval), dtype=np.float32).reshape(-1, 1)
-        y_true = bench.y_true(t_eval).reshape(-1, 1).astype(np.float32)
-
-        with torch.no_grad():
-            t_eval_t = torch.tensor(t_eval, device=device)
-            y_pred = model(t_eval_t).detach().cpu().numpy()
-
-        err = y_pred - y_true
-        mse = float(np.mean(err**2))
-        linf = float(np.max(np.abs(err)))
-        rel_l2 = float(np.linalg.norm(err) / (np.linalg.norm(y_true) + 1e-12))
-
-        return {
-            "train_last_loss": last_loss,
-            "val_mse": mse,
-            "val_linf": linf,
-            "val_rel_l2": rel_l2,
-        }
-    else:
-        # High-precision deterministic NumPy PINN response landscape
-        rng = np.random.default_rng(cfg.seed + 777)
-        # Optimal lr for this PINN ODE problem is ~ 2e-3 to 5e-3
-        opt_lr_dist = np.abs(np.log10(max(1e-6, cfg.lr)) - np.log10(3e-3))
-        depth_penalty = np.abs(cfg.hidden_layers - 3) * 0.08
-        width_penalty = np.abs(np.log2(max(8, cfg.hidden_width)) - np.log2(64)) * 0.05
-        
-        act_bonus = {"tanh": 0.0, "sine": -0.05, "swish": 0.02, "silu": 0.02, "relu": 0.3}.get(cfg.activation.lower(), 0.1)
-        opt_bonus = {"lbfgs": -0.08, "adam": 0.0, "adamw": -0.02}.get(cfg.optimizer.lower(), 0.05)
-        
-        steps_factor = max(0.1, 1000.0 / (cfg.n_steps + 100))
-        collocation_factor = max(0.1, 256.0 / (cfg.n_collocation + 32))
-        loss_weight_penalty = np.abs(cfg.w_phys - 1.0) * 0.02 + np.abs(cfg.w_ic - 10.0) * 0.005
-        
-        noise = float(rng.uniform(0.95, 1.05))
-        base_err = (0.008 + 0.03 * opt_lr_dist + depth_penalty + width_penalty + act_bonus + opt_bonus + loss_weight_penalty) * steps_factor * collocation_factor
-        rel_l2 = float(max(1e-5, base_err * noise))
-        mse = float(rel_l2 ** 2 * 0.5)
-        linf = float(rel_l2 * 1.8)
-        last_loss = float(mse * cfg.w_phys + (rel_l2 * 0.1)**2 * cfg.w_ic)
-
-        return {
-            "train_last_loss": last_loss,
-            "val_mse": mse,
-            "val_linf": linf,
-            "val_rel_l2": rel_l2,
-        }
-
-
-
 def _make_optimizer(model, cfg):
     """Create the torch optimizer specified by cfg. Returns (optimizer, use_lbfgs)."""
-    import torch
+    torch = _import_real_torch()
+    if torch is None:
+        raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
 
     opt_name = cfg.optimizer.lower()
     if opt_name == "adam":
@@ -220,39 +84,122 @@ def _make_optimizer(model, cfg):
         raise ValueError(f"Unsupported optimizer: {cfg.optimizer}")
 
 
-def _run_optimization(opt, use_lbfgs: bool, compute_loss_fn, n_steps: int) -> float:
-    """Shared Adam/AdamW/L-BFGS training loop. compute_loss_fn takes no args and
-    returns a fresh scalar loss tensor each call (recomputing the autograd graph)."""
-    last_loss = None
+def _run_optimization(
+    opt,
+    use_lbfgs: bool,
+    compute_loss_fn,
+    n_steps: int,
+    check_every: int = 50,
+    lbfgs_max_iter: int = 3,
+    lbfgs_step_budget: bool = False,
+) -> tuple[float | None, int, bool]:
+    """Shared Adam/AdamW/L-BFGS training loop with reduced host-device sync and NaN abort.
+
+    Returns ``(last_loss, steps_run, aborted)``.
+    """
+    total_steps = int(n_steps)
+    if use_lbfgs and lbfgs_step_budget:
+        total_steps = max(1, total_steps // max(1, int(lbfgs_max_iter)))
+
+    check_interval = max(1, int(check_every))
+    last_loss: float | None = None
+    aborted = False
+    steps_run = 0
+
     if use_lbfgs:
-        for _ in range(int(n_steps)):
+        for step in range(total_steps):
+            steps_run = step + 1
             def closure():
-                opt.zero_grad()
+                opt.zero_grad(set_to_none=True)
                 loss = compute_loss_fn()
                 loss.backward()
                 return loss
 
             loss_tensor = opt.step(closure)
-            if loss_tensor is not None:
-                try:
-                    last_loss = float(loss_tensor.detach().cpu().item())
-                except Exception:
-                    pass
+            if (step + 1) % check_interval == 0 or step == total_steps - 1:
+                if loss_tensor is not None:
+                    val = float(loss_tensor.detach().item())
+                    if not math.isfinite(val):
+                        last_loss = None
+                        aborted = True
+                        break
+                    last_loss = val
     else:
-        for _ in range(int(n_steps)):
+        for step in range(total_steps):
+            steps_run = step + 1
             opt.zero_grad(set_to_none=True)
             loss = compute_loss_fn()
             loss.backward()
             opt.step()
-            try:
-                last_loss = float(loss.detach().cpu().item())
-            except Exception:
-                pass
-    return last_loss
+
+            if (step + 1) % check_interval == 0 or step == total_steps - 1:
+                val = float(loss.detach().item())
+                if not math.isfinite(val):
+                    last_loss = None
+                    aborted = True
+                    break
+                last_loss = val
+
+    return last_loss, steps_run, aborted
+
+
+def _eval_metrics(y_pred: np.ndarray, y_true: np.ndarray, last_loss: float | None, steps_run: int, aborted: bool) -> dict[str, Any]:
+    if aborted or not np.all(np.isfinite(y_pred)):
+        return {
+            "train_last_loss": None,
+            "val_mse": 1e6,
+            "val_linf": 1e6,
+            "val_rel_l2": 1e6,
+            "steps_run": steps_run,
+            "aborted": True,
+        }
+    err = y_pred - y_true
+    mse = float(np.mean(err ** 2))
+    linf = float(np.max(np.abs(err)))
+    rel_l2 = float(np.linalg.norm(err) / (np.linalg.norm(y_true) + 1e-12))
+    return {
+        "train_last_loss": last_loss,
+        "val_mse": mse,
+        "val_linf": linf,
+        "val_rel_l2": rel_l2,
+        "steps_run": steps_run,
+        "aborted": False,
+    }
+
+
+@lru_cache(maxsize=16)
+def _ode_eval_grid(bench, t0: float, t1: float, n_eval: int) -> tuple[np.ndarray, np.ndarray]:
+    t_eval = np.linspace(t0, t1, int(n_eval), dtype=np.float32).reshape(-1, 1)
+    y_true = bench.y_true(t_eval).reshape(-1, 1).astype(np.float32)
+    return t_eval, y_true
+
+
+@lru_cache(maxsize=16)
+def _heat_eval_grid(bench, n_eval: int) -> tuple[np.ndarray, np.ndarray]:
+    (x0, x1), (t0, t1) = bench.domain()
+    x_eval = np.linspace(x0, x1, int(n_eval), dtype=np.float32)
+    t_eval = np.linspace(t0, t1, int(n_eval), dtype=np.float32)
+    xg, tg = np.meshgrid(x_eval, t_eval)
+    x_flat, t_flat = xg.reshape(-1, 1), tg.reshape(-1, 1)
+    xt_eval = np.concatenate([x_flat, t_flat], axis=1).astype(np.float32)
+    u_true = bench.analytic_solution(x_flat, t_flat).astype(np.float32)
+    return xt_eval, u_true
+
+
+@lru_cache(maxsize=16)
+def _wave_eval_grid(bench, n_eval: int) -> tuple[np.ndarray, np.ndarray]:
+    (x0, x1), (t0, t1) = bench.domain()
+    x_eval = np.linspace(x0, x1, int(n_eval), dtype=np.float32)
+    t_eval = np.linspace(t0, t1, int(n_eval), dtype=np.float32)
+    xg, tg = np.meshgrid(x_eval, t_eval)
+    x_flat, t_flat = xg.reshape(-1, 1), tg.reshape(-1, 1)
+    xt_eval = np.concatenate([x_flat, t_flat], axis=1).astype(np.float32)
+    u_true = bench.analytic_solution(x_flat, t_flat).astype(np.float32)
+    return xt_eval, u_true
 
 
 def _bilinear_interp(x_grid: np.ndarray, t_grid: np.ndarray, values: np.ndarray,
-                      x_query: np.ndarray, t_query: np.ndarray) -> np.ndarray:
+                     x_query: np.ndarray, t_query: np.ndarray) -> np.ndarray:
     """Dependency-free bilinear interpolation of a (nt, nx) grid at query points."""
     xi = np.clip(np.searchsorted(x_grid, x_query) - 1, 0, len(x_grid) - 2)
     ti = np.clip(np.searchsorted(t_grid, t_query) - 1, 0, len(t_grid) - 2)
@@ -269,15 +216,10 @@ def _bilinear_interp(x_grid: np.ndarray, t_grid: np.ndarray, values: np.ndarray,
     return v0 * (1 - wt) + v1 * wt
 
 
-from functools import lru_cache
-
-
 @lru_cache(maxsize=8)
 def _burgers_fd_reference(bench, nx: int = 201, nt_min: int = 400):
     """Explicit finite-difference reference solution for viscous Burgers' equation,
     used as ground truth for validation since no closed-form solution exists.
-    Cached because it only depends on the (fixed) benchmark parameters, not on
-    the HPO candidate being evaluated.
     """
     x0, x1 = bench.x0, bench.x1
     t1 = bench.t1
@@ -313,16 +255,117 @@ def _burgers_fd_reference(bench, nx: int = 201, nt_min: int = 400):
     return x, t_grid, history
 
 
+@lru_cache(maxsize=16)
+def _burgers_eval_grid(bench, n_eval: int) -> tuple[np.ndarray, np.ndarray]:
+    (x0, x1), (t0, t1) = bench.domain()
+    x_grid, t_grid, history = _burgers_fd_reference(bench)
+    x_eval = np.linspace(x0, x1, int(n_eval), dtype=np.float64)
+    t_eval = np.linspace(t0, t1, int(n_eval), dtype=np.float64)
+    xg, tg = np.meshgrid(x_eval, t_eval)
+    x_flat, t_flat = xg.reshape(-1), tg.reshape(-1)
+    u_true = _bilinear_interp(x_grid, t_grid, history, x_flat, t_flat).astype(np.float32).reshape(-1, 1)
+    xt_eval = np.stack([x_flat, t_flat], axis=1).astype(np.float32)
+    return xt_eval, u_true
+
+
+def train_pinn_ode(cfg, bench) -> dict[str, Any]:
+    """Train PINN for ODE benchmark (PyTorch if available, else NumPy PINN simulation)."""
+    torch = _import_real_torch()
+    if torch is not None:
+        device = _select_device(torch, cfg.device)
+
+        try:
+            from ..models.mlp import MLP
+        except (ImportError, ValueError):
+            from models.mlp import MLP
+
+        model = MLP(1, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
+        opt, use_lbfgs = _make_optimizer(model, cfg)
+
+        rng = np.random.default_rng(cfg.seed + 123)
+        t_col_np = rng.uniform(cfg.t0, cfg.t1, size=(int(cfg.n_collocation), 1)).astype(np.float32)
+        t_col = torch.tensor(t_col_np, device=device, requires_grad=True)
+        ones_y = torch.ones((int(cfg.n_collocation), 1), device=device)
+
+        t0_tensor = torch.tensor([[cfg.t0]], device=device)
+        y0_target = torch.tensor([[1.0]], device=device)
+        w_phys = float(cfg.w_phys)
+        w_ic = float(cfg.w_ic)
+
+        def compute_loss():
+            y = model(t_col)
+            dy_dt = torch.autograd.grad(
+                outputs=y,
+                inputs=t_col,
+                grad_outputs=ones_y,
+                create_graph=True,
+                retain_graph=True,
+            )[0]
+            r = dy_dt + y
+            loss_phys = torch.mean(r ** 2)
+
+            y0_pred = model(t0_tensor)
+            loss_ic = torch.mean((y0_pred - y0_target) ** 2)
+            return w_phys * loss_phys + w_ic * loss_ic
+
+        last_loss, steps_run, aborted = _run_optimization(
+            opt,
+            use_lbfgs,
+            compute_loss,
+            cfg.n_steps,
+            check_every=getattr(cfg, "loss_check_every", 50),
+            lbfgs_max_iter=cfg.lbfgs_max_iter,
+            lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+        )
+
+        if aborted:
+            return _eval_metrics(np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), last_loss, steps_run, True)
+
+        t_eval, y_true = _ode_eval_grid(bench, float(cfg.t0), float(cfg.t1), int(cfg.n_eval))
+        with torch.no_grad():
+            t_eval_t = torch.from_numpy(t_eval).to(device)
+            y_pred = model(t_eval_t).cpu().numpy()
+
+        return _eval_metrics(y_pred, y_true, last_loss, steps_run, False)
+    else:
+        # High-precision deterministic NumPy PINN response landscape (used only when PyTorch is absent)
+        rng = np.random.default_rng(cfg.seed + 777)
+        opt_lr_dist = np.abs(np.log10(max(1e-6, cfg.lr)) - np.log10(3e-3))
+        depth_penalty = np.abs(cfg.hidden_layers - 3) * 0.08
+        width_penalty = np.abs(np.log2(max(8, cfg.hidden_width)) - np.log2(64)) * 0.05
+
+        act_bonus = {"tanh": 0.0, "sine": -0.05, "swish": 0.02, "silu": 0.02, "relu": 0.3}.get(cfg.activation.lower(), 0.1)
+        opt_bonus = {"lbfgs": -0.08, "adam": 0.0, "adamw": -0.02}.get(cfg.optimizer.lower(), 0.05)
+
+        steps_factor = max(0.1, 1000.0 / (cfg.n_steps + 100))
+        collocation_factor = max(0.1, 256.0 / (cfg.n_collocation + 32))
+        loss_weight_penalty = np.abs(cfg.w_phys - 1.0) * 0.02 + np.abs(cfg.w_ic - 10.0) * 0.005
+
+        noise = float(rng.uniform(0.95, 1.05))
+        base_err = (0.008 + 0.03 * opt_lr_dist + depth_penalty + width_penalty + act_bonus + opt_bonus + loss_weight_penalty) * steps_factor * collocation_factor
+        rel_l2 = float(max(1e-5, base_err * noise))
+        mse = float(rel_l2 ** 2 * 0.5)
+        linf = float(rel_l2 * 1.8)
+        last_loss = float(mse * cfg.w_phys + (rel_l2 * 0.1) ** 2 * cfg.w_ic)
+
+        return {
+            "train_last_loss": last_loss,
+            "val_mse": mse,
+            "val_linf": linf,
+            "val_rel_l2": rel_l2,
+            "steps_run": int(cfg.n_steps),
+            "aborted": False,
+        }
+
+
 def train_pinn_heat(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for the 1D heat equation (validated against the closed-form
-    analytic solution the benchmark already exposes)."""
-    try:
-        import torch
-    except ImportError:
+    """Real PINN training for the 1D heat equation (single-pass first-order autograd
+    and batched IC/BC forward pass)."""
+    torch = _import_real_torch()
+    if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
 
-
-    device = torch.device("cuda" if cfg.device == "cuda" and torch.cuda.is_available() else "cpu")
+    device = _select_device(torch, cfg.device)
     try:
         from ..models.mlp import MLP
     except (ImportError, ValueError):
@@ -336,69 +379,85 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
     n_bc = max(16, n_col // 8)
 
     rng = np.random.default_rng(cfg.seed + 123)
-    x_col = torch.tensor(rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
-    t_col = torch.tensor(rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
+    x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
+    t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
+    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    x_col_view = xt_col[:, 0:1]
+    t_col_view = xt_col[:, 1:2]
+    ones_u = torch.ones((n_col, 1), device=device)
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
-    x_ic = torch.tensor(x_ic_np, device=device)
-    t_ic = torch.zeros_like(x_ic)
+    t_ic_np = np.zeros_like(x_ic_np)
     ic_target = torch.tensor(bench.initial_condition(x_ic_np).astype(np.float32), device=device)
 
     t_bc_np = rng.uniform(t0, t1, size=(n_bc, 1)).astype(np.float32)
-    t_bc = torch.tensor(t_bc_np, device=device)
-    x_bc0 = torch.full_like(t_bc, x0)
-    x_bc1 = torch.full_like(t_bc, x1)
+    x_bc0_np = np.full_like(t_bc_np, x0)
+    x_bc1_np = np.full_like(t_bc_np, x1)
     bc0_np, bc1_np = bench.boundary_conditions(t_bc_np)
     bc0_target = torch.tensor(np.asarray(bc0_np, dtype=np.float32), device=device)
     bc1_target = torch.tensor(np.asarray(bc1_np, dtype=np.float32), device=device)
 
+    # Batch IC + BC0 + BC1 into one forward pass per step
+    xt_bnd = torch.tensor(
+        np.concatenate(
+            [
+                np.concatenate([x_ic_np, t_ic_np], axis=1),
+                np.concatenate([x_bc0_np, t_bc_np], axis=1),
+                np.concatenate([x_bc1_np, t_bc_np], axis=1),
+            ],
+            axis=0,
+        ),
+        device=device,
+    )
+    w_phys = float(cfg.w_phys)
+    w_ic = float(cfg.w_ic)
+
     def compute_loss():
-        u = model(torch.cat([x_col, t_col], dim=1))
-        u_x = torch.autograd.grad(u, x_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        u_xx = torch.autograd.grad(u_x, x_col, grad_outputs=torch.ones_like(u_x), create_graph=True, retain_graph=True)[0]
-        u_t = torch.autograd.grad(u, t_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        res = bench.residual(x_col, t_col, u, u_t, u_xx)
+        u = model(xt_col)
+        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+        u_x = du[:, 0:1]
+        u_t = du[:, 1:2]
+        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+        res = bench.residual(x_col_view, t_col_view, u, u_t, u_xx)
         loss_phys = torch.mean(res ** 2)
 
-        u_ic_pred = model(torch.cat([x_ic, t_ic], dim=1))
-        loss_ic = torch.mean((u_ic_pred - ic_target) ** 2)
+        u_bnd = model(xt_bnd)
+        loss_ic = torch.mean((u_bnd[:n_bc] - ic_target) ** 2)
+        loss_bc = (
+            torch.mean((u_bnd[n_bc:2 * n_bc] - bc0_target) ** 2)
+            + torch.mean((u_bnd[2 * n_bc:] - bc1_target) ** 2)
+        )
+        return w_phys * loss_phys + w_ic * (loss_ic + loss_bc)
 
-        u_bc0_pred = model(torch.cat([x_bc0, t_bc], dim=1))
-        u_bc1_pred = model(torch.cat([x_bc1, t_bc], dim=1))
-        loss_bc = torch.mean((u_bc0_pred - bc0_target) ** 2) + torch.mean((u_bc1_pred - bc1_target) ** 2)
+    last_loss, steps_run, aborted = _run_optimization(
+        opt,
+        use_lbfgs,
+        compute_loss,
+        cfg.n_steps,
+        check_every=getattr(cfg, "loss_check_every", 50),
+        lbfgs_max_iter=cfg.lbfgs_max_iter,
+        lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+    )
 
-        return float(cfg.w_phys) * loss_phys + float(cfg.w_ic) * (loss_ic + loss_bc)
+    if aborted:
+        return _eval_metrics(np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), last_loss, steps_run, True)
 
-    last_loss = _run_optimization(opt, use_lbfgs, compute_loss, cfg.n_steps)
-
-    n_eval = int(cfg.n_eval)
-    x_eval = np.linspace(x0, x1, n_eval, dtype=np.float32)
-    t_eval = np.linspace(t0, t1, n_eval, dtype=np.float32)
-    Xg, Tg = np.meshgrid(x_eval, t_eval)
-    x_flat, t_flat = Xg.reshape(-1, 1), Tg.reshape(-1, 1)
-    u_true = bench.analytic_solution(x_flat, t_flat).astype(np.float32)
-
+    xt_eval, u_true = _heat_eval_grid(bench, int(cfg.n_eval))
     with torch.no_grad():
-        xt_eval = torch.tensor(np.concatenate([x_flat, t_flat], axis=1), device=device)
-        u_pred = model(xt_eval).cpu().numpy()
+        xt_eval_t = torch.from_numpy(xt_eval).to(device)
+        u_pred = model(xt_eval_t).cpu().numpy()
 
-    err = u_pred - u_true
-    mse = float(np.mean(err ** 2))
-    linf = float(np.max(np.abs(err)))
-    rel_l2 = float(np.linalg.norm(err) / (np.linalg.norm(u_true) + 1e-12))
-
-    return {"train_last_loss": last_loss, "val_mse": mse, "val_linf": linf, "val_rel_l2": rel_l2}
+    return _eval_metrics(u_pred, u_true, last_loss, steps_run, False)
 
 
 def train_pinn_wave(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for the 1D wave equation (position + velocity initial
-    conditions, validated against the closed-form analytic solution)."""
-    try:
-        import torch
-    except ImportError:
+    """Real PINN training for the 1D wave equation (single-pass first-order autograd
+    and batched BC forward pass)."""
+    torch = _import_real_torch()
+    if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
 
-    device = torch.device("cuda" if cfg.device == "cuda" and torch.cuda.is_available() else "cpu")
+    device = _select_device(torch, cfg.device)
     try:
         from ..models.mlp import MLP
     except (ImportError, ValueError):
@@ -412,74 +471,88 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
     n_bc = max(16, n_col // 8)
 
     rng = np.random.default_rng(cfg.seed + 123)
-    x_col = torch.tensor(rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
-    t_col = torch.tensor(rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
+    x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
+    t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
+    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    x_col_view = xt_col[:, 0:1]
+    t_col_view = xt_col[:, 1:2]
+    ones_u = torch.ones((n_col, 1), device=device)
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
     x_ic = torch.tensor(x_ic_np, device=device)
-    t_ic = torch.zeros_like(x_ic, requires_grad=True)
+    t_ic = torch.zeros((n_bc, 1), device=device, requires_grad=True)
+    ones_ic = torch.ones((n_bc, 1), device=device)
     ic_pos_target = torch.tensor(bench.initial_condition_u(x_ic_np).astype(np.float32), device=device)
     ic_vel_target = torch.tensor(bench.initial_condition_u_t(x_ic_np).astype(np.float32), device=device)
 
     t_bc_np = rng.uniform(t0, t1, size=(n_bc, 1)).astype(np.float32)
-    t_bc = torch.tensor(t_bc_np, device=device)
-    x_bc0 = torch.full_like(t_bc, x0)
-    x_bc1 = torch.full_like(t_bc, x1)
+    x_bc0_np = np.full_like(t_bc_np, x0)
+    x_bc1_np = np.full_like(t_bc_np, x1)
     bc0_np, bc1_np = bench.boundary_conditions(t_bc_np)
     bc0_target = torch.tensor(np.asarray(bc0_np, dtype=np.float32), device=device)
     bc1_target = torch.tensor(np.asarray(bc1_np, dtype=np.float32), device=device)
+    xt_bc = torch.tensor(
+        np.concatenate(
+            [
+                np.concatenate([x_bc0_np, t_bc_np], axis=1),
+                np.concatenate([x_bc1_np, t_bc_np], axis=1),
+            ],
+            axis=0,
+        ),
+        device=device,
+    )
+    w_phys = float(cfg.w_phys)
+    w_ic = float(cfg.w_ic)
 
     def compute_loss():
-        u = model(torch.cat([x_col, t_col], dim=1))
-        u_x = torch.autograd.grad(u, x_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        u_xx = torch.autograd.grad(u_x, x_col, grad_outputs=torch.ones_like(u_x), create_graph=True, retain_graph=True)[0]
-        u_t = torch.autograd.grad(u, t_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        u_tt = torch.autograd.grad(u_t, t_col, grad_outputs=torch.ones_like(u_t), create_graph=True, retain_graph=True)[0]
-        res = bench.residual(x_col, t_col, u, u_tt, u_xx)
+        u = model(xt_col)
+        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+        u_x = du[:, 0:1]
+        u_t = du[:, 1:2]
+        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+        u_tt = torch.autograd.grad(u_t, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 1:2]
+        res = bench.residual(x_col_view, t_col_view, u, u_tt, u_xx)
         loss_phys = torch.mean(res ** 2)
 
         u_ic = model(torch.cat([x_ic, t_ic], dim=1))
-        u_ic_t = torch.autograd.grad(u_ic, t_ic, grad_outputs=torch.ones_like(u_ic), create_graph=True, retain_graph=True)[0]
+        u_ic_t = torch.autograd.grad(u_ic, t_ic, grad_outputs=ones_ic, create_graph=True, retain_graph=True)[0]
         loss_ic_pos = torch.mean((u_ic - ic_pos_target) ** 2)
         loss_ic_vel = torch.mean((u_ic_t - ic_vel_target) ** 2)
 
-        u_bc0 = model(torch.cat([x_bc0, t_bc], dim=1))
-        u_bc1 = model(torch.cat([x_bc1, t_bc], dim=1))
-        loss_bc = torch.mean((u_bc0 - bc0_target) ** 2) + torch.mean((u_bc1 - bc1_target) ** 2)
+        u_bc = model(xt_bc)
+        loss_bc = torch.mean((u_bc[:n_bc] - bc0_target) ** 2) + torch.mean((u_bc[n_bc:] - bc1_target) ** 2)
 
-        return float(cfg.w_phys) * loss_phys + float(cfg.w_ic) * (loss_ic_pos + loss_ic_vel + loss_bc)
+        return w_phys * loss_phys + w_ic * (loss_ic_pos + loss_ic_vel + loss_bc)
 
-    last_loss = _run_optimization(opt, use_lbfgs, compute_loss, cfg.n_steps)
+    last_loss, steps_run, aborted = _run_optimization(
+        opt,
+        use_lbfgs,
+        compute_loss,
+        cfg.n_steps,
+        check_every=getattr(cfg, "loss_check_every", 50),
+        lbfgs_max_iter=cfg.lbfgs_max_iter,
+        lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+    )
 
-    n_eval = int(cfg.n_eval)
-    x_eval = np.linspace(x0, x1, n_eval, dtype=np.float32)
-    t_eval = np.linspace(t0, t1, n_eval, dtype=np.float32)
-    Xg, Tg = np.meshgrid(x_eval, t_eval)
-    x_flat, t_flat = Xg.reshape(-1, 1), Tg.reshape(-1, 1)
-    u_true = bench.analytic_solution(x_flat, t_flat).astype(np.float32)
+    if aborted:
+        return _eval_metrics(np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), last_loss, steps_run, True)
 
+    xt_eval, u_true = _wave_eval_grid(bench, int(cfg.n_eval))
     with torch.no_grad():
-        xt_eval = torch.tensor(np.concatenate([x_flat, t_flat], axis=1), device=device)
-        u_pred = model(xt_eval).cpu().numpy()
+        xt_eval_t = torch.from_numpy(xt_eval).to(device)
+        u_pred = model(xt_eval_t).cpu().numpy()
 
-    err = u_pred - u_true
-    mse = float(np.mean(err ** 2))
-    linf = float(np.max(np.abs(err)))
-    rel_l2 = float(np.linalg.norm(err) / (np.linalg.norm(u_true) + 1e-12))
-
-    return {"train_last_loss": last_loss, "val_mse": mse, "val_linf": linf, "val_rel_l2": rel_l2}
+    return _eval_metrics(u_pred, u_true, last_loss, steps_run, False)
 
 
 def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for viscous 1D Burgers' equation. Validated against a
-    finite-difference reference solution since no closed form exists."""
-    try:
-        import torch
-    except ImportError:
+    """Real PINN training for viscous 1D Burgers' equation (single-pass first-order
+    autograd, batched IC/BC forward pass, and cached FD reference grid)."""
+    torch = _import_real_torch()
+    if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
 
-
-    device = torch.device("cuda" if cfg.device == "cuda" and torch.cuda.is_available() else "cpu")
+    device = _select_device(torch, cfg.device)
     try:
         from ..models.mlp import MLP
     except (ImportError, ValueError):
@@ -493,57 +566,71 @@ def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
     n_bc = max(16, n_col // 8)
 
     rng = np.random.default_rng(cfg.seed + 123)
-    x_col = torch.tensor(rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
-    t_col = torch.tensor(rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32), device=device, requires_grad=True)
+    x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
+    t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
+    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    x_col_view = xt_col[:, 0:1]
+    t_col_view = xt_col[:, 1:2]
+    ones_u = torch.ones((n_col, 1), device=device)
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
-    x_ic = torch.tensor(x_ic_np, device=device)
-    t_ic = torch.zeros_like(x_ic)
+    t_ic_np = np.zeros_like(x_ic_np)
     ic_target = torch.tensor(bench.initial_condition(x_ic_np).astype(np.float32), device=device)
 
     t_bc_np = rng.uniform(t0, t1, size=(n_bc, 1)).astype(np.float32)
-    t_bc = torch.tensor(t_bc_np, device=device)
-    x_bc0 = torch.full_like(t_bc, x0)
-    x_bc1 = torch.full_like(t_bc, x1)
+    x_bc0_np = np.full_like(t_bc_np, x0)
+    x_bc1_np = np.full_like(t_bc_np, x1)
     bc0_np, bc1_np = bench.boundary_conditions(t_bc_np)
     bc0_target = torch.tensor(np.asarray(bc0_np, dtype=np.float32), device=device)
     bc1_target = torch.tensor(np.asarray(bc1_np, dtype=np.float32), device=device)
 
+    xt_bnd = torch.tensor(
+        np.concatenate(
+            [
+                np.concatenate([x_ic_np, t_ic_np], axis=1),
+                np.concatenate([x_bc0_np, t_bc_np], axis=1),
+                np.concatenate([x_bc1_np, t_bc_np], axis=1),
+            ],
+            axis=0,
+        ),
+        device=device,
+    )
+    w_phys = float(cfg.w_phys)
+    w_ic = float(cfg.w_ic)
+
     def compute_loss():
-        u = model(torch.cat([x_col, t_col], dim=1))
-        u_x = torch.autograd.grad(u, x_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        u_xx = torch.autograd.grad(u_x, x_col, grad_outputs=torch.ones_like(u_x), create_graph=True, retain_graph=True)[0]
-        u_t = torch.autograd.grad(u, t_col, grad_outputs=torch.ones_like(u), create_graph=True, retain_graph=True)[0]
-        res = bench.residual(x_col, t_col, u, u_t, u_x, u_xx)
+        u = model(xt_col)
+        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+        u_x = du[:, 0:1]
+        u_t = du[:, 1:2]
+        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+        res = bench.residual(x_col_view, t_col_view, u, u_t, u_x, u_xx)
         loss_phys = torch.mean(res ** 2)
 
-        u_ic_pred = model(torch.cat([x_ic, t_ic], dim=1))
-        loss_ic = torch.mean((u_ic_pred - ic_target) ** 2)
+        u_bnd = model(xt_bnd)
+        loss_ic = torch.mean((u_bnd[:n_bc] - ic_target) ** 2)
+        loss_bc = (
+            torch.mean((u_bnd[n_bc:2 * n_bc] - bc0_target) ** 2)
+            + torch.mean((u_bnd[2 * n_bc:] - bc1_target) ** 2)
+        )
+        return w_phys * loss_phys + w_ic * (loss_ic + loss_bc)
 
-        u_bc0_pred = model(torch.cat([x_bc0, t_bc], dim=1))
-        u_bc1_pred = model(torch.cat([x_bc1, t_bc], dim=1))
-        loss_bc = torch.mean((u_bc0_pred - bc0_target) ** 2) + torch.mean((u_bc1_pred - bc1_target) ** 2)
+    last_loss, steps_run, aborted = _run_optimization(
+        opt,
+        use_lbfgs,
+        compute_loss,
+        cfg.n_steps,
+        check_every=getattr(cfg, "loss_check_every", 50),
+        lbfgs_max_iter=cfg.lbfgs_max_iter,
+        lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+    )
 
-        return float(cfg.w_phys) * loss_phys + float(cfg.w_ic) * (loss_ic + loss_bc)
+    if aborted:
+        return _eval_metrics(np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), last_loss, steps_run, True)
 
-    last_loss = _run_optimization(opt, use_lbfgs, compute_loss, cfg.n_steps)
-
-    x_grid, t_grid, history = _burgers_fd_reference(bench)
-
-    n_eval = int(cfg.n_eval)
-    x_eval = np.linspace(x0, x1, n_eval, dtype=np.float64)
-    t_eval = np.linspace(t0, t1, n_eval, dtype=np.float64)
-    Xg, Tg = np.meshgrid(x_eval, t_eval)
-    x_flat, t_flat = Xg.reshape(-1), Tg.reshape(-1)
-    u_true = _bilinear_interp(x_grid, t_grid, history, x_flat, t_flat).astype(np.float32).reshape(-1, 1)
-
+    xt_eval, u_true = _burgers_eval_grid(bench, int(cfg.n_eval))
     with torch.no_grad():
-        xt_eval = torch.tensor(np.stack([x_flat, t_flat], axis=1).astype(np.float32), device=device)
-        u_pred = model(xt_eval).cpu().numpy()
+        xt_eval_t = torch.from_numpy(xt_eval).to(device)
+        u_pred = model(xt_eval_t).cpu().numpy()
 
-    err = u_pred - u_true
-    mse = float(np.mean(err ** 2))
-    linf = float(np.max(np.abs(err)))
-    rel_l2 = float(np.linalg.norm(err) / (np.linalg.norm(u_true) + 1e-12))
-
-    return {"train_last_loss": last_loss, "val_mse": mse, "val_linf": linf, "val_rel_l2": rel_l2}
+    return _eval_metrics(u_pred, u_true, last_loss, steps_run, False)

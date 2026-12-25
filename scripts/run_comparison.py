@@ -32,14 +32,15 @@ if str(project_root / "src") not in sys.path:
 
 from hpo.pde_robust_optimizer import _decode_solution, run_pde_robust_opt
 from hpo.search_space import SearchSpace, decode_solution
-from training.pinn_trainer import TrainConfig, train_pinn
+from training.pinn_trainer import TrainConfig, resolve_device, train_pinn
 from utils import ensure_dir
 
 METHODS = [
-    "PDE-Robust-DE", "Fixed DE", "Random Search", "GA", "PSO", "GSA", "ACO",
+    "PDE-Robust-DE v2", "PDE-Robust-DE", "Fixed DE", "Random Search", "GA", "PSO", "GSA", "ACO",
     "Two-Stage Baseline", "Default PINN",
 ]
 COLORS = {
+    "PDE-Robust-DE v2": "#054a29",
     "PDE-Robust-DE": "#0b6e4f",
     "Fixed DE": "#2f6690",
     "Random Search": "#d17a22",
@@ -58,11 +59,15 @@ def _save_json(path: str, payload: dict[str, Any]) -> None:
 
 
 def _random_search(
-    output_dir: str, benchmark: str, seed: int, evals: int, steps: int
+    output_dir: str, benchmark: str, seed: int, evals: int, steps: int,
+    device: str = "cpu", lbfgs_step_budget: bool = False,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     space = SearchSpace()
-    base = TrainConfig(seed=seed, n_steps=steps, benchmark_type=benchmark)
+    base = TrainConfig(
+        seed=seed, device=device, n_steps=steps, benchmark_type=benchmark,
+        lbfgs_step_budget=lbfgs_step_budget,
+    )
     lower, upper = space.get_bounds()
     history: list[float] = []
     best = float("inf")
@@ -73,10 +78,10 @@ def _random_search(
         config = decode_solution(candidate, space, base)
         metrics = train_pinn(config)
         error = float(metrics["val_rel_l2"])
-        best = min(best, error)
-        history.append(best)
-        if error <= best:
+        if error < best:
+            best = error
             best_config = metrics["config"]
+        history.append(best)
     return {
         "final_error": history[-1],
         "history": history,
@@ -87,9 +92,13 @@ def _random_search(
 
 
 def _default_pinn(
-    benchmark: str, seed: int, evals: int, steps: int
+    benchmark: str, seed: int, evals: int, steps: int,
+    device: str = "cpu", lbfgs_step_budget: bool = False,
 ) -> dict[str, Any]:
-    base = TrainConfig(seed=seed, n_steps=steps, benchmark_type=benchmark)
+    base = TrainConfig(
+        seed=seed, device=device, n_steps=steps, benchmark_type=benchmark,
+        lbfgs_step_budget=lbfgs_step_budget,
+    )
     history: list[float] = []
     best = float("inf")
     started = time.perf_counter()
@@ -107,12 +116,16 @@ def _default_pinn(
 
 
 def _generic_search(
-    benchmark: str, seed: int, evals: int, steps: int, method: str
+    benchmark: str, seed: int, evals: int, steps: int, method: str,
+    device: str = "cpu", lbfgs_step_budget: bool = False,
 ) -> dict[str, Any]:
     """Run a lightweight baseline with exact candidate-level accounting."""
     rng = np.random.default_rng(seed)
     space = SearchSpace()
-    base = TrainConfig(seed=seed, n_steps=steps, benchmark_type=benchmark)
+    base = TrainConfig(
+        seed=seed, device=device, n_steps=steps, benchmark_type=benchmark,
+        lbfgs_step_budget=lbfgs_step_budget,
+    )
     lower, upper = space.get_bounds()
     dimension = len(lower)
     history: list[float] = []
@@ -244,9 +257,17 @@ def _de_run(
     steps: int,
     adaptive: bool,
     bounce_back: bool,
+    algorithm: str = "jade",
+    device: str = "cpu",
+    n_workers: int = 1,
+    use_lpsr: bool = False,
+    use_surrogate: bool = False,
+    lbfgs_step_budget: bool = False,
 ) -> dict[str, Any]:
     population = min(10, evals)
-    if population < 4 or evals % population:
+    if population < 4:
+        raise ValueError("evals must be at least 4 for DE methods")
+    if not use_lpsr and evals % population:
         raise ValueError("evals must be divisible by a population size of at least 4")
     generations = (evals // population) - 1
     metrics = run_pde_robust_opt(
@@ -258,16 +279,27 @@ def _de_run(
         n_steps=steps,
         adaptive=adaptive,
         bounce_back=bounce_back,
+        device=device,
+        n_workers=n_workers,
+        algorithm=algorithm,
+        use_lpsr=use_lpsr,
+        total_evals=evals,
+        use_surrogate=use_surrogate,
+        lbfgs_step_budget=lbfgs_step_budget,
+        retrain_best=False,
     )
     if metrics["n_evaluations"] != evals:
         raise RuntimeError(
             f"Expected {evals} evaluations, got {metrics['n_evaluations']}"
         )
+    best_history = list(np.minimum.accumulate(metrics["history"]))
     return {
-        "final_error": float(metrics["history"][-1]),
-        "history": metrics["history"],
+        "final_error": float(best_history[-1]),
+        "history": best_history,
         "n_evaluations": metrics["n_evaluations"],
-        "runtime_sec": 0.0,
+        "n_cache_hits": metrics.get("n_cache_hits", 0),
+        "n_aborted": metrics.get("n_aborted", 0),
+        "runtime_sec": float(metrics.get("runtime_sec", 0.0)),
         "config": metrics["config"],
     }
 
@@ -279,18 +311,35 @@ def run_method(
     seed: int,
     evals: int,
     steps: int,
+    device: str = "cpu",
+    n_workers: int = 1,
+    lbfgs_step_budget: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    if method == "PDE-Robust-DE":
-        result = _de_run(output_dir, benchmark, seed, evals, steps, True, True)
+    if method == "PDE-Robust-DE v2":
+        result = _de_run(
+            output_dir, benchmark, seed, evals, steps, True, True,
+            algorithm="lshade", device=device, n_workers=n_workers,
+            use_lpsr=(evals >= 16), lbfgs_step_budget=lbfgs_step_budget,
+        )
+    elif method == "PDE-Robust-DE":
+        result = _de_run(
+            output_dir, benchmark, seed, evals, steps, True, True,
+            algorithm="jade", device=device, n_workers=n_workers,
+            lbfgs_step_budget=lbfgs_step_budget,
+        )
     elif method == "Fixed DE":
-        result = _de_run(output_dir, benchmark, seed, evals, steps, False, False)
+        result = _de_run(
+            output_dir, benchmark, seed, evals, steps, False, False,
+            algorithm="jade", device=device, n_workers=n_workers,
+            lbfgs_step_budget=lbfgs_step_budget,
+        )
     elif method == "Random Search":
-        result = _random_search(output_dir, benchmark, seed, evals, steps)
+        result = _random_search(output_dir, benchmark, seed, evals, steps, device=device, lbfgs_step_budget=lbfgs_step_budget)
     elif method == "Default PINN":
-        result = _default_pinn(benchmark, seed, evals, steps)
+        result = _default_pinn(benchmark, seed, evals, steps, device=device, lbfgs_step_budget=lbfgs_step_budget)
     elif method in {"GA", "PSO", "GSA", "ACO", "Two-Stage Baseline"}:
-        result = _generic_search(benchmark, seed, evals, steps, method)
+        result = _generic_search(benchmark, seed, evals, steps, method, device=device, lbfgs_step_budget=lbfgs_step_budget)
     else:
         raise ValueError(f"Unknown comparison method: {method}")
     result["runtime_sec"] = time.perf_counter() - started
@@ -298,20 +347,35 @@ def run_method(
 
 
 def run_ablation(
-    output_dir: str, benchmarks: list[str], seeds: list[int], evals: int, steps: int
+    output_dir: str,
+    benchmarks: list[str],
+    seeds: list[int],
+    evals: int,
+    steps: int,
+    device: str = "cpu",
+    n_workers: int = 1,
+    lbfgs_step_budget: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     variants = {
-        "Adaptive + Bounce-back": (True, True),
-        "Adaptive + Clipping": (True, False),
-        "Fixed + Clipping": (False, False),
+        "L-SHADE + LHS + Log (v2)": ("lshade", True, True, evals >= 16, False),
+        "L-SHADE + Surrogate": ("lshade", True, True, evals >= 16, True),
+        "JADE + Bounce-back (v1)": ("jade", True, True, False, False),
+        "JADE + Clipping": ("jade", True, False, False, False),
+        "Fixed + Clipping": ("jade", False, False, False, False),
     }
     results: dict[str, list[dict[str, Any]]] = {name: [] for name in variants}
     for benchmark in benchmarks:
         for seed in seeds:
-            for name, (adaptive, bounce_back) in variants.items():
-                variant_dir = os.path.join(output_dir, "ablation", benchmark, name.lower().replace(" ", "_"), f"seed_{seed}")
+            for name, (algo, adaptive, bounce_back, use_lpsr, use_surrogate) in variants.items():
+                slug = name.lower().replace(" ", "_").replace("+", "plus").replace("(", "").replace(")", "")
+                variant_dir = os.path.join(output_dir, "ablation", benchmark, slug, f"seed_{seed}")
                 started = time.perf_counter()
-                result = _de_run(variant_dir, benchmark, seed, evals, steps, adaptive, bounce_back)
+                result = _de_run(
+                    variant_dir, benchmark, seed, evals, steps, adaptive, bounce_back,
+                    algorithm=algo, device=device, n_workers=n_workers,
+                    use_lpsr=use_lpsr, use_surrogate=use_surrogate,
+                    lbfgs_step_budget=lbfgs_step_budget,
+                )
                 result.update({"benchmark": benchmark, "seed": seed, "runtime_sec": time.perf_counter() - started})
                 results[name].append(result)
     return results
@@ -437,18 +501,26 @@ def main() -> None:
     parser.add_argument("--evals", type=int, default=80)
     parser.add_argument("--steps", type=int, default=1200)
     parser.add_argument("--threshold", type=float, default=0.01)
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--lbfgs-step-budget", action="store_true")
     parser.add_argument("--out-dir", default="outputs/pde_robust_de_comparison")
     parser.add_argument("--skip-ablation", action="store_true")
     args = parser.parse_args()
 
+    resolved_device = resolve_device(args.device)
     ensure_dir(args.out_dir)
     rows: list[dict[str, Any]] = []
     for benchmark in args.benchmarks:
         for method in METHODS:
             for seed in args.seeds:
                 method_dir = os.path.join(args.out_dir, "runs", benchmark, method.lower().replace(" ", "_"), f"seed_{seed}")
-                print(f"{benchmark.upper():8s} {method:16s} seed={seed}")
-                result = run_method(method, method_dir, benchmark, seed, args.evals, args.steps)
+                print(f"{benchmark.upper():8s} {method:18s} seed={seed} device={resolved_device}")
+                result = run_method(
+                    method, method_dir, benchmark, seed, args.evals, args.steps,
+                    device=resolved_device, n_workers=args.workers,
+                    lbfgs_step_budget=args.lbfgs_step_budget,
+                )
                 rows.append({"benchmark": benchmark, "method": method, "seed": seed, **result})
 
     data: dict[str, Any] = {
@@ -459,11 +531,18 @@ def main() -> None:
             "evaluations_per_run": args.evals,
             "training_steps_per_candidate": args.steps,
             "threshold": args.threshold,
+            "device": resolved_device,
+            "workers": args.workers,
+            "lbfgs_step_budget": args.lbfgs_step_budget,
         },
         "results": rows,
     }
     if not args.skip_ablation:
-        data["ablation"] = run_ablation(args.out_dir, args.benchmarks, args.seeds, args.evals, args.steps)
+        data["ablation"] = run_ablation(
+            args.out_dir, args.benchmarks, args.seeds, args.evals, args.steps,
+            device=resolved_device, n_workers=args.workers,
+            lbfgs_step_budget=args.lbfgs_step_budget,
+        )
     _save_json(os.path.join(args.out_dir, "comparison_results.json"), data)
     plot_comparison(data, args.out_dir, args.threshold)
     print(f"Saved comparison results and plots to {args.out_dir}")

@@ -29,6 +29,12 @@ python scripts\run_pde_robust_de.py heat --seeds 0 1 2 3 4 5 6 7 8 9 --generatio
 
 Use `--quick` for a short smoke test. Results are written to `outputs/pde_robust_de/<benchmark>/`, including one JSON file per run and `pde_robust_de_summary.json` for a seed batch.
 
+## Run on Google Colab
+
+Open [pde_robust_de_colab.ipynb](notebooks/pde_robust_de_colab.ipynb) in Colab and authorize the Google Drive mount. Run all cells with `MODE = "smoke"` to check the workflow. For a full run, select a GPU runtime, set `MODE = "long"`, and choose the benchmark, seeds, and budget.
+
+Find the live log, checkpoints, final metrics, and convergence plot under `My Drive/OptimizationOverviewPINN/runs/<benchmark>/<mode>/<run-name>/`. After a disconnect, rerun with the same settings and device type to resume from the completed trainings. Use the **Check results** cell to inspect saved progress.
+
 ## Controlled Comparison
 
 Compare PDE-Robust-DE with fixed-parameter DE, random search, GA, PSO, GSA, ACO, a two-stage 70/30 baseline, and a repeated default PINN configuration using the same candidate budget:
