@@ -65,23 +65,131 @@ def get_benchmark(benchmark_type: str):
             raise ValueError(f"Unsupported benchmark type: {benchmark_type}")
 
 
-def _make_optimizer(model, cfg):
-    """Create the torch optimizer specified by cfg. Returns (optimizer, use_lbfgs)."""
+def _make_optimizer(model, cfg, device=None):
+    """Create the torch optimizer specified by cfg. Returns (optimizer, use_lbfgs).
+
+    Uses ``fused=True`` for Adam/AdamW on CUDA when supported to collapse per-parameter
+    optimizer kernels into a single CUDA kernel launch.
+    """
     torch = _import_real_torch()
     if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
 
     opt_name = cfg.optimizer.lower()
+    use_fused = device is not None and getattr(device, "type", "") == "cuda"
     if opt_name == "adam":
+        if use_fused:
+            try:
+                return torch.optim.Adam(model.parameters(), lr=float(cfg.lr), fused=True), False
+            except Exception:
+                pass
         return torch.optim.Adam(model.parameters(), lr=float(cfg.lr)), False
     elif opt_name == "adamw":
+        if use_fused:
+            try:
+                return torch.optim.AdamW(model.parameters(), lr=float(cfg.lr), fused=True), False
+            except Exception:
+                pass
         return torch.optim.AdamW(model.parameters(), lr=float(cfg.lr)), False
     elif opt_name == "lbfgs":
         return torch.optim.LBFGS(
-            model.parameters(), lr=float(cfg.lr), max_iter=int(cfg.lbfgs_max_iter)
+            model.parameters(),
+            lr=float(cfg.lr),
+            max_iter=int(cfg.lbfgs_max_iter),
         ), True
     else:
         raise ValueError(f"Unsupported optimizer: {cfg.optimizer}")
+
+
+def _act_derivs(torch_mod, name: str, z):
+    """Return ``(phi(z), phi'(z), phi''(z))`` analytically for smooth PINN activations."""
+    if name == "tanh":
+        a = torch_mod.tanh(z)
+        d1 = 1.0 - a * a
+        d2 = -2.0 * a * d1
+        return a, d1, d2
+    if name == "sine":
+        a = torch_mod.sin(z)
+        d1 = torch_mod.cos(z)
+        return a, d1, -a
+    if name in ("silu", "swish"):
+        s = torch_mod.sigmoid(z)
+        a = z * s
+        ds = s * (1.0 - s)
+        d1 = s + z * ds
+        d2 = ds * (2.0 + z * (1.0 - 2.0 * s))
+        return a, d1, d2
+    return None
+
+
+def _can_use_taylor(model, act_name: str, use_taylor: bool) -> bool:
+    if not use_taylor:
+        return False
+    return str(act_name).lower() in {"tanh", "sine", "silu", "swish"} and hasattr(model, "net")
+
+
+def _get_linears(model):
+    torch = _import_real_torch()
+    assert torch is not None
+    return [m for m in model.net if isinstance(m, torch.nn.Linear)]
+
+
+def _mlp_taylor_1d(torch_mod, linears, t, act_name: str):
+    """Exact forward-mode ``(y, dy/dt)`` for a 1D-input MLP without ``create_graph=True``."""
+    name = act_name.lower()
+    l0 = linears[0]
+    wt0 = l0.weight.t()
+    z = torch_mod.addmm(l0.bias, t, wt0)
+    h, d1, _ = _act_derivs(torch_mod, name, z)
+    ht = d1 * wt0[0:1]
+    for layer in linears[1:-1]:
+        wt = layer.weight.t()
+        z = torch_mod.addmm(layer.bias, h, wt)
+        zt = ht @ wt
+        h, d1, _ = _act_derivs(torch_mod, name, z)
+        ht = d1 * zt
+    last = linears[-1]
+    wt = last.weight.t()
+    return torch_mod.addmm(last.bias, h, wt), ht @ wt
+
+
+def _mlp_taylor_2d(torch_mod, linears, xt, act_name: str, need_tt: bool = False):
+    """Exact forward-mode ``(u, u_x, u_t, u_xx, u_tt)`` for a 2D-input MLP without
+    ``create_graph=True`` or higher-order backward graphs."""
+    name = act_name.lower()
+    l0 = linears[0]
+    wt0 = l0.weight.t()
+    z = torch_mod.addmm(l0.bias, xt, wt0)
+    hx0 = wt0[0:1]
+    ht0 = wt0[1:2]
+    h, d1, d2 = _act_derivs(torch_mod, name, z)
+    hx = d1 * hx0
+    ht = d1 * ht0
+    hxx = d2 * (hx0 * hx0)
+    htt = d2 * (ht0 * ht0) if need_tt else None
+
+    for layer in linears[1:-1]:
+        wt = layer.weight.t()
+        z = torch_mod.addmm(layer.bias, h, wt)
+        zx = hx @ wt
+        zt = ht @ wt
+        zxx = hxx @ wt
+        ztt = (htt @ wt) if need_tt else None
+        h, d1, d2 = _act_derivs(torch_mod, name, z)
+        hx = d1 * zx
+        ht = d1 * zt
+        hxx = d2 * (zx * zx) + d1 * zxx
+        if need_tt:
+            htt = d2 * (zt * zt) + d1 * ztt
+
+    last = linears[-1]
+    wt = last.weight.t()
+    u = torch_mod.addmm(last.bias, h, wt)
+    ux = hx @ wt
+    ut = ht @ wt
+    uxx = hxx @ wt
+    utt = (htt @ wt) if need_tt else None
+    return u, ux, ut, uxx, utt
 
 
 def _run_optimization(
@@ -92,8 +200,12 @@ def _run_optimization(
     check_every: int = 50,
     lbfgs_max_iter: int = 3,
     lbfgs_step_budget: bool = False,
+    loss_tol: float = 1e-9,
+    stall_patience: int = 2,
+    stall_rel_tol: float = 1e-6,
 ) -> tuple[float | None, int, bool]:
-    """Shared Adam/AdamW/L-BFGS training loop with reduced host-device sync and NaN abort.
+    """Shared Adam/AdamW/L-BFGS training loop with reduced host-device sync,
+    NaN/Inf early abort, loss-tolerance early-stop, and L-BFGS stall early-stop.
 
     Returns ``(last_loss, steps_run, aborted)``.
     """
@@ -103,6 +215,8 @@ def _run_optimization(
 
     check_interval = max(1, int(check_every))
     last_loss: float | None = None
+    prev_check_loss: float | None = None
+    stall_count = 0
     aborted = False
     steps_run = 0
 
@@ -124,6 +238,17 @@ def _run_optimization(
                         aborted = True
                         break
                     last_loss = val
+                    if loss_tol > 0.0 and val <= loss_tol:
+                        break
+                    if prev_check_loss is not None and stall_patience > 0 and prev_check_loss > 0.0:
+                        rel_drop = (prev_check_loss - val) / prev_check_loss
+                        if rel_drop < stall_rel_tol:
+                            stall_count += 1
+                            if stall_count >= stall_patience:
+                                break
+                        else:
+                            stall_count = 0
+                    prev_check_loss = val
     else:
         for step in range(total_steps):
             steps_run = step + 1
@@ -139,6 +264,8 @@ def _run_optimization(
                     aborted = True
                     break
                 last_loss = val
+                if loss_tol > 0.0 and val <= loss_tol:
+                    break
 
     return last_loss, steps_run, aborted
 
@@ -280,12 +407,14 @@ def train_pinn_ode(cfg, bench) -> dict[str, Any]:
             from models.mlp import MLP
 
         model = MLP(1, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
-        opt, use_lbfgs = _make_optimizer(model, cfg)
+        opt, use_lbfgs = _make_optimizer(model, cfg, device=device)
 
         rng = np.random.default_rng(cfg.seed + 123)
         t_col_np = rng.uniform(cfg.t0, cfg.t1, size=(int(cfg.n_collocation), 1)).astype(np.float32)
-        t_col = torch.tensor(t_col_np, device=device, requires_grad=True)
-        ones_y = torch.ones((int(cfg.n_collocation), 1), device=device)
+        use_taylor = _can_use_taylor(model, cfg.activation, getattr(cfg, "use_taylor", True))
+        t_col = torch.tensor(t_col_np, device=device, requires_grad=not use_taylor)
+        ones_y = None if use_taylor else torch.ones((int(cfg.n_collocation), 1), device=device)
+        linears = _get_linears(model) if use_taylor else None
 
         t0_tensor = torch.tensor([[cfg.t0]], device=device)
         y0_target = torch.tensor([[1.0]], device=device)
@@ -293,14 +422,17 @@ def train_pinn_ode(cfg, bench) -> dict[str, Any]:
         w_ic = float(cfg.w_ic)
 
         def compute_loss():
-            y = model(t_col)
-            dy_dt = torch.autograd.grad(
-                outputs=y,
-                inputs=t_col,
-                grad_outputs=ones_y,
-                create_graph=True,
-                retain_graph=True,
-            )[0]
+            if use_taylor:
+                y, dy_dt = _mlp_taylor_1d(torch, linears, t_col, cfg.activation)
+            else:
+                y = model(t_col)
+                dy_dt = torch.autograd.grad(
+                    outputs=y,
+                    inputs=t_col,
+                    grad_outputs=ones_y,
+                    create_graph=True,
+                    retain_graph=True,
+                )[0]
             r = dy_dt + y
             loss_phys = torch.mean(r ** 2)
 
@@ -316,6 +448,9 @@ def train_pinn_ode(cfg, bench) -> dict[str, Any]:
             check_every=getattr(cfg, "loss_check_every", 50),
             lbfgs_max_iter=cfg.lbfgs_max_iter,
             lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+            loss_tol=getattr(cfg, "loss_tol", 1e-9),
+            stall_patience=getattr(cfg, "stall_patience", 2),
+            stall_rel_tol=getattr(cfg, "stall_rel_tol", 1e-6),
         )
 
         if aborted:
@@ -359,8 +494,8 @@ def train_pinn_ode(cfg, bench) -> dict[str, Any]:
 
 
 def train_pinn_heat(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for the 1D heat equation (single-pass first-order autograd
-    and batched IC/BC forward pass)."""
+    """Real PINN training for the 1D heat equation (Taylor-mode forward derivatives,
+    fused CUDA Adam/AdamW, batched IC/BC forward pass, and early-stop)."""
     torch = _import_real_torch()
     if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
@@ -372,7 +507,7 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
         from models.mlp import MLP
 
     model = MLP(2, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
-    opt, use_lbfgs = _make_optimizer(model, cfg)
+    opt, use_lbfgs = _make_optimizer(model, cfg, device=device)
 
     (x0, x1), (t0, t1) = bench.domain()
     n_col = int(cfg.n_collocation)
@@ -381,10 +516,16 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
     rng = np.random.default_rng(cfg.seed + 123)
     x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
     t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
-    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    use_taylor = _can_use_taylor(model, cfg.activation, getattr(cfg, "use_taylor", True))
+    xt_col = torch.tensor(
+        np.concatenate([x_col_np, t_col_np], axis=1),
+        device=device,
+        requires_grad=not use_taylor,
+    )
     x_col_view = xt_col[:, 0:1]
     t_col_view = xt_col[:, 1:2]
-    ones_u = torch.ones((n_col, 1), device=device)
+    ones_u = None if use_taylor else torch.ones((n_col, 1), device=device)
+    linears = _get_linears(model) if use_taylor else None
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
     t_ic_np = np.zeros_like(x_ic_np)
@@ -413,11 +554,14 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
     w_ic = float(cfg.w_ic)
 
     def compute_loss():
-        u = model(xt_col)
-        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
-        u_x = du[:, 0:1]
-        u_t = du[:, 1:2]
-        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+        if use_taylor:
+            u, _, u_t, u_xx, _ = _mlp_taylor_2d(torch, linears, xt_col, cfg.activation, need_tt=False)
+        else:
+            u = model(xt_col)
+            du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+            u_x = du[:, 0:1]
+            u_t = du[:, 1:2]
+            u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
         res = bench.residual(x_col_view, t_col_view, u, u_t, u_xx)
         loss_phys = torch.mean(res ** 2)
 
@@ -437,6 +581,9 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
         check_every=getattr(cfg, "loss_check_every", 50),
         lbfgs_max_iter=cfg.lbfgs_max_iter,
         lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+        loss_tol=getattr(cfg, "loss_tol", 1e-9),
+        stall_patience=getattr(cfg, "stall_patience", 2),
+        stall_rel_tol=getattr(cfg, "stall_rel_tol", 1e-6),
     )
 
     if aborted:
@@ -451,8 +598,8 @@ def train_pinn_heat(cfg, bench) -> dict[str, Any]:
 
 
 def train_pinn_wave(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for the 1D wave equation (single-pass first-order autograd
-    and batched BC forward pass)."""
+    """Real PINN training for the 1D wave equation (Taylor-mode forward derivatives,
+    fused CUDA Adam/AdamW, batched BC forward pass, and early-stop)."""
     torch = _import_real_torch()
     if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
@@ -464,7 +611,7 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
         from models.mlp import MLP
 
     model = MLP(2, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
-    opt, use_lbfgs = _make_optimizer(model, cfg)
+    opt, use_lbfgs = _make_optimizer(model, cfg, device=device)
 
     (x0, x1), (t0, t1) = bench.domain()
     n_col = int(cfg.n_collocation)
@@ -473,15 +620,22 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
     rng = np.random.default_rng(cfg.seed + 123)
     x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
     t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
-    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    use_taylor = _can_use_taylor(model, cfg.activation, getattr(cfg, "use_taylor", True))
+    xt_col = torch.tensor(
+        np.concatenate([x_col_np, t_col_np], axis=1),
+        device=device,
+        requires_grad=not use_taylor,
+    )
     x_col_view = xt_col[:, 0:1]
     t_col_view = xt_col[:, 1:2]
-    ones_u = torch.ones((n_col, 1), device=device)
+    ones_u = None if use_taylor else torch.ones((n_col, 1), device=device)
+    linears = _get_linears(model) if use_taylor else None
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
     x_ic = torch.tensor(x_ic_np, device=device)
-    t_ic = torch.zeros((n_bc, 1), device=device, requires_grad=True)
-    ones_ic = torch.ones((n_bc, 1), device=device)
+    t_ic = torch.zeros((n_bc, 1), device=device, requires_grad=not use_taylor)
+    xt_ic = torch.tensor(np.concatenate([x_ic_np, np.zeros_like(x_ic_np)], axis=1), device=device)
+    ones_ic = None if use_taylor else torch.ones((n_bc, 1), device=device)
     ic_pos_target = torch.tensor(bench.initial_condition_u(x_ic_np).astype(np.float32), device=device)
     ic_vel_target = torch.tensor(bench.initial_condition_u_t(x_ic_np).astype(np.float32), device=device)
 
@@ -505,17 +659,21 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
     w_ic = float(cfg.w_ic)
 
     def compute_loss():
-        u = model(xt_col)
-        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
-        u_x = du[:, 0:1]
-        u_t = du[:, 1:2]
-        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
-        u_tt = torch.autograd.grad(u_t, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 1:2]
+        if use_taylor:
+            u, _, _, u_xx, u_tt = _mlp_taylor_2d(torch, linears, xt_col, cfg.activation, need_tt=True)
+            u_ic, _, u_ic_t, _, _ = _mlp_taylor_2d(torch, linears, xt_ic, cfg.activation, need_tt=False)
+        else:
+            u = model(xt_col)
+            du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+            u_x = du[:, 0:1]
+            u_t = du[:, 1:2]
+            u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+            u_tt = torch.autograd.grad(u_t, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 1:2]
+            u_ic = model(torch.cat([x_ic, t_ic], dim=1))
+            u_ic_t = torch.autograd.grad(u_ic, t_ic, grad_outputs=ones_ic, create_graph=True, retain_graph=True)[0]
         res = bench.residual(x_col_view, t_col_view, u, u_tt, u_xx)
         loss_phys = torch.mean(res ** 2)
 
-        u_ic = model(torch.cat([x_ic, t_ic], dim=1))
-        u_ic_t = torch.autograd.grad(u_ic, t_ic, grad_outputs=ones_ic, create_graph=True, retain_graph=True)[0]
         loss_ic_pos = torch.mean((u_ic - ic_pos_target) ** 2)
         loss_ic_vel = torch.mean((u_ic_t - ic_vel_target) ** 2)
 
@@ -532,6 +690,9 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
         check_every=getattr(cfg, "loss_check_every", 50),
         lbfgs_max_iter=cfg.lbfgs_max_iter,
         lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+        loss_tol=getattr(cfg, "loss_tol", 1e-9),
+        stall_patience=getattr(cfg, "stall_patience", 2),
+        stall_rel_tol=getattr(cfg, "stall_rel_tol", 1e-6),
     )
 
     if aborted:
@@ -546,8 +707,8 @@ def train_pinn_wave(cfg, bench) -> dict[str, Any]:
 
 
 def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
-    """Real PINN training for viscous 1D Burgers' equation (single-pass first-order
-    autograd, batched IC/BC forward pass, and cached FD reference grid)."""
+    """Real PINN training for viscous 1D Burgers' equation (Taylor-mode forward
+    derivatives, fused CUDA Adam/AdamW, batched IC/BC pass, and early-stop)."""
     torch = _import_real_torch()
     if torch is None:
         raise RuntimeError("PyTorch is required for PDE-Robust-DE training")
@@ -559,7 +720,7 @@ def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
         from models.mlp import MLP
 
     model = MLP(2, 1, cfg.hidden_layers, cfg.hidden_width, cfg.activation).to(device)
-    opt, use_lbfgs = _make_optimizer(model, cfg)
+    opt, use_lbfgs = _make_optimizer(model, cfg, device=device)
 
     (x0, x1), (t0, t1) = bench.domain()
     n_col = int(cfg.n_collocation)
@@ -568,10 +729,16 @@ def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
     rng = np.random.default_rng(cfg.seed + 123)
     x_col_np = rng.uniform(x0, x1, size=(n_col, 1)).astype(np.float32)
     t_col_np = rng.uniform(t0, t1, size=(n_col, 1)).astype(np.float32)
-    xt_col = torch.tensor(np.concatenate([x_col_np, t_col_np], axis=1), device=device, requires_grad=True)
+    use_taylor = _can_use_taylor(model, cfg.activation, getattr(cfg, "use_taylor", True))
+    xt_col = torch.tensor(
+        np.concatenate([x_col_np, t_col_np], axis=1),
+        device=device,
+        requires_grad=not use_taylor,
+    )
     x_col_view = xt_col[:, 0:1]
     t_col_view = xt_col[:, 1:2]
-    ones_u = torch.ones((n_col, 1), device=device)
+    ones_u = None if use_taylor else torch.ones((n_col, 1), device=device)
+    linears = _get_linears(model) if use_taylor else None
 
     x_ic_np = rng.uniform(x0, x1, size=(n_bc, 1)).astype(np.float32)
     t_ic_np = np.zeros_like(x_ic_np)
@@ -599,11 +766,14 @@ def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
     w_ic = float(cfg.w_ic)
 
     def compute_loss():
-        u = model(xt_col)
-        du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
-        u_x = du[:, 0:1]
-        u_t = du[:, 1:2]
-        u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
+        if use_taylor:
+            u, u_x, u_t, u_xx, _ = _mlp_taylor_2d(torch, linears, xt_col, cfg.activation, need_tt=False)
+        else:
+            u = model(xt_col)
+            du = torch.autograd.grad(u, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0]
+            u_x = du[:, 0:1]
+            u_t = du[:, 1:2]
+            u_xx = torch.autograd.grad(u_x, xt_col, grad_outputs=ones_u, create_graph=True, retain_graph=True)[0][:, 0:1]
         res = bench.residual(x_col_view, t_col_view, u, u_t, u_x, u_xx)
         loss_phys = torch.mean(res ** 2)
 
@@ -623,6 +793,9 @@ def train_pinn_burgers(cfg, bench) -> dict[str, Any]:
         check_every=getattr(cfg, "loss_check_every", 50),
         lbfgs_max_iter=cfg.lbfgs_max_iter,
         lbfgs_step_budget=getattr(cfg, "lbfgs_step_budget", False),
+        loss_tol=getattr(cfg, "loss_tol", 1e-9),
+        stall_patience=getattr(cfg, "stall_patience", 2),
+        stall_rel_tol=getattr(cfg, "stall_rel_tol", 1e-6),
     )
 
     if aborted:

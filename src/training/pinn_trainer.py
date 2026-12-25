@@ -69,6 +69,10 @@ class TrainConfig:
     n_steps: int = 2000
     n_collocation: int = 256
     loss_check_every: int = 50  # check loss finiteness / sync every N steps (avoids per-step CUDA sync)
+    use_taylor: bool = True  # exact analytic forward-mode derivatives (no create_graph=True)
+    loss_tol: float = 1e-9  # stop early once composite loss drops below this tolerance
+    stall_patience: int = 2  # consecutive check windows with tiny drop before stopping L-BFGS
+    stall_rel_tol: float = 1e-6  # relative drop threshold for L-BFGS stall early-stop
 
     # Loss weights
     w_phys: float = 1.0

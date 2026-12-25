@@ -61,6 +61,10 @@ def _config_cache_key(cfg: TrainConfig) -> tuple[Any, ...]:
         round(float(cfg.w_phys), 10),
         round(float(cfg.w_ic), 10),
         cfg.loss_check_every,
+        cfg.use_taylor,
+        cfg.stall_patience,
+        cfg.stall_rel_tol,
+        cfg.loss_tol,
     )
 
 
@@ -296,6 +300,10 @@ def run_pde_robust_opt(
     surrogate_warmup: int = 16,
     lbfgs_step_budget: bool = False,
     loss_check_every: int = 50,
+    use_taylor: bool = True,
+    stall_patience: int = 2,
+    stall_rel_tol: float = 1e-6,
+    loss_tol: float = 1e-9,
     memoize: bool = True,
     retrain_best: bool = False,
     memory_size: int = 5,
@@ -347,6 +355,10 @@ def run_pde_robust_opt(
         benchmark_type=benchmark_type,
         lbfgs_step_budget=lbfgs_step_budget,
         loss_check_every=loss_check_every,
+        use_taylor=use_taylor,
+        stall_patience=stall_patience,
+        stall_rel_tol=stall_rel_tol,
+        loss_tol=loss_tol,
     )
     lb, ub = space.get_bounds(log_scale=use_log_space)
     dim = len(lb)
@@ -405,14 +417,33 @@ def run_pde_robust_opt(
             if effective_workers > 1 and len(to_run_cfgs) > 1:
                 with ProcessPoolExecutor(max_workers=effective_workers) as pool:
                     run_outputs = list(pool.map(_eval_config_worker, to_run_cfgs))
+                for idx, cfg, metrics in zip(to_run_indices, to_run_cfgs, run_outputs):
+                    results[idx] = metrics
+                    n_unique_trainings += 1
+                    if memoize:
+                        eval_cache[_config_cache_key(cfg)] = dict(metrics)
             else:
-                run_outputs = [train_pinn(cfg) for cfg in to_run_cfgs]
-
-            for idx, cfg, metrics in zip(to_run_indices, to_run_cfgs, run_outputs):
-                results[idx] = metrics
-                n_unique_trainings += 1
-                if memoize:
-                    eval_cache[_config_cache_key(cfg)] = dict(metrics)
+                for pos, (idx, cfg) in enumerate(zip(to_run_indices, to_run_cfgs)):
+                    metrics = train_pinn(cfg)
+                    results[idx] = metrics
+                    n_unique_trainings += 1
+                    if memoize:
+                        eval_cache[_config_cache_key(cfg)] = dict(metrics)
+                    if log_callback is not None:
+                        fit_live = float(metrics["val_rel_l2"])
+                        best_live = min(best_fit, fit_live)
+                        log_callback(
+                            {
+                                "eval": eval_cursor + idx + 1,
+                                "budget": budget,
+                                "generation": generation,
+                                "val_rel_l2": fit_live,
+                                "best_rel_l2": best_live,
+                                "aborted": bool(metrics.get("aborted", False)),
+                                "steps_run": int(metrics.get("steps_run", n_steps)),
+                                "train_time_sec": float(metrics.get("train_time_sec", 0.0)),
+                            }
+                        )
 
         final_results: list[dict[str, Any]] = []
         for idx, (x, cfg, metrics) in enumerate(zip(xs, cfgs, results)):
@@ -439,7 +470,7 @@ def run_pde_robust_opt(
                         "metrics": metrics,
                     }
                 )
-            if log_callback is not None:
+            if log_callback is not None and (effective_workers > 1 or idx not in to_run_indices):
                 log_callback(
                     {
                         "eval": eval_cursor,
@@ -448,6 +479,7 @@ def run_pde_robust_opt(
                         "val_rel_l2": fit,
                         "best_rel_l2": best_fit,
                         "aborted": bool(metrics.get("aborted", False)),
+                        "steps_run": int(metrics.get("steps_run", n_steps)),
                         "train_time_sec": float(metrics.get("train_time_sec", 0.0)),
                     }
                 )
@@ -629,6 +661,8 @@ def run_pde_robust_opt(
     best_metrics["use_archive"] = use_archive
     best_metrics["use_lpsr"] = use_lpsr
     best_metrics["use_surrogate"] = use_surrogate
+    best_metrics["use_taylor"] = use_taylor
+    best_metrics["stall_patience"] = stall_patience
     best_metrics["lbfgs_step_budget"] = lbfgs_step_budget
 
     ensure_dir(out_dir)
